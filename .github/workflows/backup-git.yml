@@ -1,0 +1,44 @@
+name: Backup Git versionado
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '48 5 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: backup-git
+  cancel-in-progress: false
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Gerar e testar bundle restauravel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          gh auth setup-git
+          mkdir backup
+          git clone --mirror "https://github.com/$REPOSITORY.git" original.git
+          git -C original.git fsck --full --strict
+          git -C original.git for-each-ref --format='%(refname) %(objectname)' | sort > backup/refs.txt
+          git -C original.git bundle create "$PWD/backup/repository.bundle" --all
+          git -C original.git bundle verify "$PWD/backup/repository.bundle"
+          git clone --mirror backup/repository.bundle restored.git
+          git -C restored.git fsck --full --strict
+          git -C restored.git for-each-ref --format='%(refname) %(objectname)' | sort > restored-refs.txt
+          diff -u backup/refs.txt restored-refs.txt
+          printf 'repository=%s\nrun_id=%s\ncreated_utc=%s\n' "$REPOSITORY" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" > backup/manifest.txt
+          (cd backup && sha256sum repository.bundle refs.txt manifest.txt > SHA256SUMS)
+      - name: Disponibilizar backup temporário
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-backup-${{ github.event.repository.name }}-${{ github.run_id }}
+          path: backup/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
