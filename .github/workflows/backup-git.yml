@@ -5,6 +5,8 @@ on:
     - cron: '48 5 * * *'
 permissions:
   contents: read
+  issues: read
+  pull-requests: read
 concurrency:
   group: backup-git
   cancel-in-progress: false
@@ -34,6 +36,91 @@ jobs:
           diff -u backup/refs.txt restored-refs.txt
           printf 'repository=%s\nrun_id=%s\ncreated_utc=%s\n' "$REPOSITORY" "$GITHUB_RUN_ID" "$(date -u +%FT%TZ)" > backup/manifest.txt
           (cd backup && sha256sum repository.bundle refs.txt manifest.txt > SHA256SUMS)
+      - name: Preservar metadados e arquivos de releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p backup/metadata backup/releases
+          python - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          repo = os.environ["REPOSITORY"]
+          base = pathlib.Path("backup")
+          meta = base / "metadata"
+          errors = []
+          def call(endpoint, target, paginate=False):
+              cmd = ["gh", "api", endpoint]
+              if paginate:
+                  cmd += ["--paginate", "--slurp"]
+              p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              if p.returncode:
+                  errors.append({"endpoint": endpoint, "status": "unavailable", "exit": p.returncode, "detail": p.stderr.decode(errors="replace")[:500]})
+                  return None
+              try:
+                  obj = json.loads(p.stdout)
+              except ValueError:
+                  errors.append({"endpoint": endpoint, "status": "invalid_json"})
+                  return None
+              target.write_bytes(p.stdout)
+              return obj
+          def items(obj):
+              return [item for page in (obj or []) for item in page]
+          prefix = "repos/" + repo
+          info = call(prefix, meta / "repository.json") or {}
+          for endpoint, filename in [
+              ("issues?state=all&per_page=100", "issues.json"),
+              ("issues/comments?per_page=100", "issue-comments.json"),
+              ("issues/events?per_page=100", "issue-events.json"),
+              ("labels?per_page=100", "labels.json"),
+              ("milestones?state=all&per_page=100", "milestones.json"),
+              ("pulls/comments?per_page=100", "pull-comments.json"),
+          ]:
+              call(prefix + "/" + endpoint, meta / filename, True)
+          pulls = items(call(prefix + "/pulls?state=all&per_page=100", meta / "pulls.json", True))
+          for pr in pulls:
+              n = int(pr["number"])
+              call(prefix + f"/pulls/{n}/reviews?per_page=100", meta / f"pull-{n}-reviews.json", True)
+          releases = items(call(prefix + "/releases?per_page=100", meta / "releases.json", True))
+          assets = []
+          for release in releases:
+              rid = int(release["id"])
+              listing = items(call(prefix + f"/releases/{rid}/assets?per_page=100", meta / f"release-{rid}-assets.json", True))
+              for asset in listing:
+                  aid = int(asset["id"])
+                  path = base / "releases" / str(aid)
+                  size = int(asset["size"])
+                  # No unbounded transfer of very large assets without cost review.
+                  if size > 100 * 1024 * 1024:
+                      errors.append({"asset": aid, "status": "size_review_required", "size": size})
+                      continue
+                  with path.open("wb") as out:
+                      p = subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream", prefix + f"/releases/assets/{aid}"], stdout=out, stderr=subprocess.PIPE)
+                  digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                  declared = asset.get("digest")
+                  if p.returncode or path.stat().st_size != size or (declared and declared != "sha256:" + digest):
+                      path.unlink()
+                      errors.append({"asset": aid, "status": "download_validation_failed"})
+                      continue
+                  assets.append({"id": aid, "name": asset["name"], "release": rid, "path": str(path.relative_to(base)), "bytes": size, "sha256": digest})
+          lfs = subprocess.run(["git", "-C", "original.git", "lfs", "ls-files", "--all", "--long"], capture_output=True)
+          (meta / "lfs-pointers.txt").write_bytes(lfs.stdout)
+          if lfs.returncode or lfs.stdout.strip():
+              errors.append({"scope": "lfs", "status": "objects_need_review" if not lfs.returncode else "inventory_failed"})
+          wiki = "disabled" if info.get("has_wiki") is False else "not_confirmed"
+          if info.get("has_wiki"):
+              r = subprocess.run(["git", "clone", "--mirror", "https://github.com/" + repo + ".wiki.git", "wiki.git"], capture_output=True)
+              if r.returncode == 0:
+                  subprocess.run(["git", "-C", "wiki.git", "fsck", "--full", "--strict"], check=True)
+                  subprocess.run(["git", "-C", "wiki.git", "bundle", "create", str(base.resolve() / "wiki.bundle"), "--all"], check=True)
+                  subprocess.run(["git", "-C", "wiki.git", "bundle", "verify", str(base.resolve() / "wiki.bundle")], check=True)
+                  wiki = "bundled"
+              else:
+                  errors.append({"scope": "wiki", "status": "not_confirmed", "detail": r.stderr.decode(errors="replace")[:300]})
+          (meta / "coverage.json").write_text(json.dumps({"repository":repo,"pulls":len(pulls),"releases":len(releases),"release_assets":assets,"wiki":wiki,"errors":errors,"scope":"REST metadata, issue/pull comments and reviews, release assets, wiki when available, LFS inventory. Not secrets or workflow logs."}, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+          (cd backup && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
       - name: Disponibilizar backup temporário
         uses: actions/upload-artifact@v4
         with:
